@@ -15,7 +15,7 @@ func (c *OracleConnector) BuildUpsert(_ context.Context, table string, record ma
 	keySet := make(map[string]bool, len(keys))
 	var matches []string
 	for _, key := range keys {
-		if key == "" || keySet[key] || record[key] == nil || record[key] == "" {
+		if key == "" || keySet[key] || record[key] == nil || isEmptyUpsertKey(record[key]) {
 			return "", nil, fmt.Errorf("missing, empty or duplicate conflict key %q", key)
 		}
 		keySet[key] = true
@@ -49,4 +49,72 @@ func (c *OracleConnector) BuildUpsert(_ context.Context, table string, record ma
 	}
 	stmt += " WHEN NOT MATCHED THEN INSERT (" + strings.Join(insertCols, ", ") + ") VALUES (" + strings.Join(values, ", ") + ")"
 	return stmt, args, nil
+}
+
+func isEmptyUpsertKey(value interface{}) bool {
+	switch v := value.(type) {
+	case string:
+		return v == ""
+	case []byte:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+// UpsertRecords executes a batch atomically using the table primary key.
+// All statements are validated before opening the transaction.
+func (c *OracleConnector) UpsertRecords(ctx context.Context, table string, records []map[string]interface{}) (int64, error) {
+	if len(records) == 0 {
+		return 0, fmt.Errorf("at least one record is required")
+	}
+	schema, err := c.IntrospectTable(ctx, table)
+	if err != nil {
+		return 0, err
+	}
+	if len(schema.PrimaryKey) == 0 {
+		return 0, fmt.Errorf("upsert requires a primary key")
+	}
+	columns := make(map[string]bool, len(schema.Columns))
+	for _, col := range schema.Columns {
+		columns[col.Name] = true
+	}
+	type statement struct {
+		sql string
+		args []interface{}
+	}
+	statements := make([]statement, 0, len(records))
+	for _, record := range records {
+		for col := range record {
+			if !columns[col] {
+				return 0, fmt.Errorf("unknown column %q", col)
+			}
+		}
+		sql, args, err := c.BuildUpsert(ctx, table, record, schema.PrimaryKey)
+		if err != nil {
+			return 0, err
+		}
+		statements = append(statements, statement{sql: sql, args: args})
+	}
+	tx, err := c.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var affected int64
+	for _, stmt := range statements {
+		result, err := tx.ExecContext(ctx, stmt.sql, stmt.args...)
+		if err != nil {
+			return 0, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		affected += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
